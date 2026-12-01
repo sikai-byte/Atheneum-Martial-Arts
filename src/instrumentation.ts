@@ -11,5 +11,7 @@ export async function register() {
     startClassReminderSchedule();
     const { startFeedbackDigestSchedule } = await import("./lib/feedbackDigest");
     startFeedbackDigestSchedule();
+    const { startMembershipSummarySchedule } = await import("./lib/membershipSummary");
+    startMembershipSummarySchedule();
   }
 }
