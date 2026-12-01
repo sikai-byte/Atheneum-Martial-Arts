@@ -23,7 +23,7 @@ test.describe("monthly membership summary", () => {
     });
     await db.memberProfile.update({
       where: { id: archived.profile.id },
-      data: { membershipType: "MONTHLY", membershipPlan: "Adult Monthly", membershipRenewsAt: new Date(2029, 11, 5), inactiveAt: new Date(2030, 0, 5) },
+      data: { membershipRenewsAt: new Date(2029, 11, 5), inactiveAt: new Date(2030, 0, 5) },
     });
     await db.memberProfile.update({
       where: { id: later.profile.id },

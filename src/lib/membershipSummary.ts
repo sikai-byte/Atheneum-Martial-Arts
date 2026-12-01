@@ -32,10 +32,10 @@ function isLastDayOfMonth(now: Date): boolean {
 /** Collects memberships that need staff attention: ending through the end of next month, already lapsed, archived this month, or punch passes nearly used up. */
 export async function buildMembershipSummary(
   db: PrismaClient = prisma,
-  now: Date = new Date()
+  now: Date = new Date(),
+  archivedSince: Date = new Date(now.getFullYear(), now.getMonth(), 1)
 ): Promise<MembershipSummary> {
   const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-  const startOfMonth = new Date(now.getFullYear(), now.getMonth(), 1);
   const endOfNextMonth = new Date(now.getFullYear(), now.getMonth() + 2, 1);
 
   const profiles = await db.memberProfile.findMany({
@@ -43,8 +43,13 @@ export async function buildMembershipSummary(
     include: { user: true, household: { include: { users: true } } },
     orderBy: [{ membershipRenewsAt: "asc" }, { name: "asc" }],
   });
+  const archivedProfiles = await db.memberProfile.findMany({
+    where: { deactivatedAt: null, inactiveAt: { gte: archivedSince, lte: now } },
+    include: { user: true, household: { include: { users: true } } },
+    orderBy: [{ inactiveAt: "asc" }, { name: "asc" }],
+  });
 
-  const row = (p: (typeof profiles)[number], date: string): SummaryRow => {
+  const row = (p: (typeof archivedProfiles)[number], date: string): SummaryRow => {
     const account =
       (p.user && !p.user.deactivatedAt ? p.user : null) ??
       p.household.users.find((u) => u.role === "PARENT" && !u.deactivatedAt);
@@ -64,9 +69,7 @@ export async function buildMembershipSummary(
     overdue: renewing
       .filter((p) => !p.inactiveAt && p.membershipRenewsAt! < startOfToday)
       .map((p) => row(p, shortDate(p.membershipRenewsAt!))),
-    archived: profiles
-      .filter((p) => p.inactiveAt && p.inactiveAt >= startOfMonth)
-      .map((p) => row(p, p.membershipRenewsAt ? shortDate(p.membershipRenewsAt) : "")),
+    archived: archivedProfiles.map((p) => row(p, p.membershipRenewsAt ? shortDate(p.membershipRenewsAt) : "")),
     punchPasses: profiles
       .filter(
         (p) =>
@@ -108,7 +111,7 @@ export function membershipSummaryHtml(summary: MembershipSummary, now: Date): st
     <p>Membership summary for <strong>${monthName(now)}</strong>. Update the renewal date on a member's page once they re-up; members are archived automatically 30 days after their membership ends.</p>
     ${section(`Ending from today through ${monthName(next)}`, "Ends", summary.upcoming, "None.")}
     ${section("Ended and not renewed yet", "Ended", summary.overdue, "None — everyone is up to date.")}
-    ${section(`Archived in ${monthName(now)}`, "Ended", summary.archived, "None.")}
+    ${section("Archived since the last summary", "Ended", summary.archived, "None.")}
     ${section("Punch passes on their last class", "Left", summary.punchPasses, "None.")}
     <p style="margin-top:24px"><a href="${appUrl()}/admin">Open the admin page</a></p>
   </div>`;
@@ -130,6 +133,14 @@ export async function runMembershipSummaryPass(
     const sent = await db.telemetryEvent.findFirst({ where: { type: "AUTOMATED_EMAIL", metadata: marker } });
     if (sent) return null;
   }
+  // Archives since the previous summary, so ones made after last month's send aren't missed.
+  const previous = await db.telemetryEvent.findFirst({
+    where: { type: "AUTOMATED_EMAIL", metadata: { startsWith: MARKER_PREFIX } },
+    orderBy: { createdAt: "desc" },
+  });
+  const startOfMonth = new Date(now.getFullYear(), now.getMonth(), 1);
+  const archivedSince =
+    previous && previous.createdAt < startOfMonth ? previous.createdAt : startOfMonth;
 
   const admins = await db.user.findMany({
     where: { role: "ADMIN", deactivatedAt: null },
@@ -137,12 +148,19 @@ export async function runMembershipSummaryPass(
   });
   if (admins.length === 0) return null;
 
-  const summary = await buildMembershipSummary(db, now);
+  const summary = await buildMembershipSummary(db, now, archivedSince);
   const subject = `${monthName(now)} membership summary: ${summary.upcoming.length} ending soon, ${summary.overdue.length} not renewed`;
   const html = membershipSummaryHtml(summary, now);
+  const failures: unknown[] = [];
   for (const admin of admins) {
-    await sendEmail(admin.email, subject, html);
+    try {
+      await sendEmail(admin.email, subject, html);
+    } catch (err) {
+      console.error(`[membership-summary] Send to ${admin.email} failed:`, err);
+      failures.push(err);
+    }
   }
+  if (failures.length === admins.length) throw failures[0];
   if (!opts.preview) {
     await db.telemetryEvent.create({ data: { type: "AUTOMATED_EMAIL", metadata: marker } });
   }
